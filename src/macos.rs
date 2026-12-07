@@ -285,6 +285,33 @@ fn show_restart_required_dialog() {
         .status();
 }
 
+pub fn notify(title: &str, body: &str) {
+    let escape = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!(
+        "display notification \"{}\" with title \"{}\"",
+        escape(body),
+        escape(title),
+    );
+    let _ = std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(&script)
+        .spawn();
+}
+
+/// A muted or disabled input (e.g. the built-in mic with the lid closed)
+/// records silence, which transcribes to nothing and otherwise fails silently.
+pub fn notify_no_speech() {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    let device = cpal::default_host()
+        .default_input_device()
+        .and_then(|d| d.name().ok())
+        .unwrap_or_else(|| "none".to_string());
+    notify(
+        "utter: no speech detected",
+        &format!("Input: {device}. Check the input in System Settings > Sound."),
+    );
+}
+
 
 // --- Audio capture ---------------------------------------------------------
 //

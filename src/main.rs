@@ -530,6 +530,8 @@ async fn stop_and_transcribe(daemon: &Daemon) -> Result<String> {
         return Err(anyhow!("no audio captured"));
     }
 
+    #[cfg(target_os = "macos")]
+    let long_enough_to_expect_speech = samples.len() >= MIN_SAMPLES_FOR_NO_SPEECH_NOTICE;
     let started = Instant::now();
     let model = daemon.model.clone();
     let text = tokio::task::spawn_blocking(move || -> Result<String> {
@@ -563,8 +565,16 @@ async fn stop_and_transcribe(daemon: &Daemon) -> Result<String> {
     if !out.is_empty() {
         emit_text(&out, &daemon.config).await;
     }
+    #[cfg(target_os = "macos")]
+    if out.is_empty() && long_enough_to_expect_speech {
+        macos::notify_no_speech();
+    }
     Ok(out)
 }
+
+/// 0.5 s at 16 kHz. Shorter presses are usually accidental taps.
+#[cfg(target_os = "macos")]
+const MIN_SAMPLES_FOR_NO_SPEECH_NOTICE: usize = 8_000;
 
 #[cfg(target_os = "linux")]
 async fn obtain_samples(state: State) -> Result<Vec<f32>> {
