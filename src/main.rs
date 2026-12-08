@@ -21,6 +21,7 @@ mod config;
 use config::Config;
 mod dictionary;
 use dictionary::{Dictionary, DictionaryStore};
+mod input_check;
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -488,7 +489,13 @@ async fn reply<W: tokio::io::AsyncWriteExt + Unpin>(write: &mut W, msg: &str) {
     }
 }
 
-async fn start_recording(daemon: &Daemon) -> Result<()> {
+async fn start_recording(daemon: &Arc<Daemon>) -> Result<()> {
+    record(daemon).await?;
+    tokio::spawn(watch_input(daemon.clone()));
+    Ok(())
+}
+
+async fn record(daemon: &Daemon) -> Result<()> {
     let mut state = daemon.state.lock().await;
     if matches!(*state, State::Recording { .. }) {
         return Err(anyhow!("already recording"));
@@ -515,6 +522,95 @@ async fn start_recording(daemon: &Daemon) -> Result<()> {
     Ok(())
 }
 
+/// Runs the input checks once the recording has enough audio, so a broken
+/// mic is reported while the key is still held.
+async fn watch_input(daemon: Arc<Daemon>) {
+    let started = Instant::now();
+    loop {
+        tokio::time::sleep(input_check::POLL_INTERVAL).await;
+        let peeked = {
+            let state = daemon.state.lock().await;
+            if matches!(*state, State::Idle) {
+                return;
+            }
+            peek_samples(&state).await
+        };
+        let (samples, samples_per_sec) = match peeked {
+            Ok(p) => p,
+            Err(e) => {
+                log::warn!("input check: {e:#}");
+                return;
+            }
+        };
+        if input_check::enough_audio(samples.len(), samples_per_sec) {
+            if let Some(problem) = input_check::diagnose(&samples) {
+                let device = input_device_name().await;
+                log::warn!("input check: {problem:?} on {device:?}");
+                notify(problem.title(), &problem.body(device.as_deref()));
+            }
+            return;
+        }
+        if started.elapsed() >= input_check::GIVE_UP_AFTER {
+            log::warn!("input check: under {:?} of audio after {:?}, skipped", input_check::MIN_AUDIO, input_check::GIVE_UP_AFTER);
+            return;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn peek_samples(state: &State) -> Result<(Vec<f32>, u32)> {
+    let State::Recording { wav_path, .. } = state else {
+        return Err(anyhow!("not recording"));
+    };
+    let bytes = tokio::fs::read(wav_path).await.context("read in-progress wav")?;
+    Ok((partial_wav_samples(&bytes), 16_000))
+}
+
+/// Samples from a WAV that arecord (S16_LE, mono) is still writing. Its
+/// header is 44 bytes; the length fields aren't final yet, so they're ignored.
+#[cfg(target_os = "linux")]
+fn partial_wav_samples(bytes: &[u8]) -> Vec<f32> {
+    const WAV_HEADER_LEN: usize = 44;
+    bytes
+        .get(WAV_HEADER_LEN..)
+        .unwrap_or_default()
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / i16::MAX as f32)
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+async fn peek_samples(state: &State) -> Result<(Vec<f32>, u32)> {
+    let State::Recording { capture } = state else {
+        return Err(anyhow!("not recording"));
+    };
+    macos::peek_samples(capture)
+}
+
+#[cfg(target_os = "linux")]
+async fn input_device_name() -> Option<String> {
+    let out = Command::new("pactl").arg("get-default-source").output().await.ok()?;
+    let name = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (out.status.success() && !name.is_empty()).then_some(name)
+}
+
+#[cfg(target_os = "macos")]
+async fn input_device_name() -> Option<String> {
+    macos::input_device_name()
+}
+
+#[cfg(target_os = "linux")]
+fn notify(title: &str, body: &str) {
+    if let Err(e) = std::process::Command::new("notify-send").args([title, body]).spawn() {
+        log::warn!("notify-send: {e}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn notify(title: &str, body: &str) {
+    macos::notify(title, body);
+}
+
 async fn stop_and_transcribe(daemon: &Daemon) -> Result<String> {
     let prev_state = {
         let mut state = daemon.state.lock().await;
@@ -530,8 +626,6 @@ async fn stop_and_transcribe(daemon: &Daemon) -> Result<String> {
         return Err(anyhow!("no audio captured"));
     }
 
-    #[cfg(target_os = "macos")]
-    let long_enough_to_expect_speech = samples.len() >= MIN_SAMPLES_FOR_NO_SPEECH_NOTICE;
     let started = Instant::now();
     let model = daemon.model.clone();
     let text = tokio::task::spawn_blocking(move || -> Result<String> {
@@ -565,16 +659,8 @@ async fn stop_and_transcribe(daemon: &Daemon) -> Result<String> {
     if !out.is_empty() {
         emit_text(&out, &daemon.config).await;
     }
-    #[cfg(target_os = "macos")]
-    if out.is_empty() && long_enough_to_expect_speech {
-        macos::notify_no_speech();
-    }
     Ok(out)
 }
-
-/// 0.5 s at 16 kHz. Shorter presses are usually accidental taps.
-#[cfg(target_os = "macos")]
-const MIN_SAMPLES_FOR_NO_SPEECH_NOTICE: usize = 8_000;
 
 #[cfg(target_os = "linux")]
 async fn obtain_samples(state: State) -> Result<Vec<f32>> {
@@ -1314,8 +1400,23 @@ fn run_systemctl_user(args: &[&str]) -> std::io::Result<std::process::ExitStatus
 mod tests {
     use super::{
         canonical_name_for, cleanup_transcription, parse_key_name, selections_to_write,
-        Selection,
+        partial_wav_samples, Selection,
     };
+
+    #[test]
+    fn partial_wav_skips_header_and_trailing_byte() {
+        let mut bytes = vec![0xAA; 44];
+        bytes.extend_from_slice(&0i16.to_le_bytes());
+        bytes.extend_from_slice(&i16::MAX.to_le_bytes());
+        bytes.push(0x01);
+        assert_eq!(partial_wav_samples(&bytes), vec![0.0, 1.0]);
+    }
+
+    #[test]
+    fn partial_wav_header_only_is_empty() {
+        assert!(partial_wav_samples(&[0u8; 30]).is_empty());
+        assert!(partial_wav_samples(&[0u8; 44]).is_empty());
+    }
 
     #[test]
     fn drops_fillers() {

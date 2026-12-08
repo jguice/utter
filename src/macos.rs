@@ -298,18 +298,9 @@ pub fn notify(title: &str, body: &str) {
         .spawn();
 }
 
-/// A muted or disabled input (e.g. the built-in mic with the lid closed)
-/// records silence, which transcribes to nothing and otherwise fails silently.
-pub fn notify_no_speech() {
+pub fn input_device_name() -> Option<String> {
     use cpal::traits::{DeviceTrait, HostTrait};
-    let device = cpal::default_host()
-        .default_input_device()
-        .and_then(|d| d.name().ok())
-        .unwrap_or_else(|| "none".to_string());
-    notify(
-        "utter: no speech detected",
-        &format!("Input: {device}. Check the input in System Settings > Sound."),
-    );
+    cpal::default_host().default_input_device()?.name().ok()
 }
 
 
@@ -327,6 +318,7 @@ pub struct AudioCapture {
     stop_tx: std::sync::mpsc::Sender<()>,
     thread: std::thread::JoinHandle<Result<u32>>,  // returns source sample rate
     channels: u16,
+    rate: u32,
 }
 
 fn build_input_stream(
@@ -430,7 +422,7 @@ pub async fn start_audio() -> Result<AudioCapture> {
         Ok(rate)
     });
 
-    let (channels, _rate) = ready_rx
+    let (channels, rate) = ready_rx
         .recv()
         .map_err(|_| anyhow!("cpal thread died before sending ready"))??;
 
@@ -439,11 +431,23 @@ pub async fn start_audio() -> Result<AudioCapture> {
         stop_tx,
         thread,
         channels,
+        rate,
     })
 }
 
+/// Raw samples captured so far (interleaved, source rate) and their count
+/// per second.
+pub fn peek_samples(capture: &AudioCapture) -> Result<(Vec<f32>, u32)> {
+    let samples = capture
+        .shared
+        .lock()
+        .map_err(|e| anyhow!("lock samples: {e}"))?
+        .clone();
+    Ok((samples, capture.rate * capture.channels as u32))
+}
+
 pub async fn stop_audio(capture: AudioCapture) -> Result<Vec<f32>> {
-    let AudioCapture { shared, stop_tx, thread, channels } = capture;
+    let AudioCapture { shared, stop_tx, thread, channels, .. } = capture;
     let _ = stop_tx.send(());
     let rate = tokio::task::spawn_blocking(move || thread.join())
         .await
