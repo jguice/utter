@@ -408,13 +408,5 @@ fn notify_restart(flag_name: &str, new_value: bool) {
             "Saved. Restart utter to apply.".to_string(),
         ),
     };
-    let script = format!(
-        "display notification \"{}\" with title \"{}\"",
-        body.replace('\\', "\\\\").replace('"', "\\\""),
-        title.replace('\\', "\\\\").replace('"', "\\\""),
-    );
-    let _ = std::process::Command::new("osascript")
-        .arg("-e")
-        .arg(&script)
-        .spawn();
+    crate::macos::notify(&title, &body);
 }
